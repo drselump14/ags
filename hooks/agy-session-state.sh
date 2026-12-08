@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Antigravity (agy) hook: keep one JSON state file per session in ~/.claude/session-state/
-# for the `agent-top` TUI. Wired in ~/.gemini/config/hooks.json to:
+# for the `ags` TUI. Wired in ~/.gemini/config/hooks.json to:
 # SessionStart, PreInvocation, PostToolUse, Stop.
 # Always outputs `{}` on stdout and exits 0 so it can never block agy.
 
@@ -123,7 +123,7 @@ jq -n \
     else $s end
 ' >"$tmp" 2>/dev/null && mv "$tmp" "$file" || rm -f "$tmp"
 
-# Nudge the sketchybar agent-top widget (no-op when sketchybar isn't running).
+# Nudge the sketchybar ags widget (no-op when sketchybar isn't running).
 sb=$(command -v sketchybar || echo /opt/homebrew/bin/sketchybar)
 [[ -x $sb ]] && ("$sb" --trigger agent_sessions >/dev/null 2>&1 &)
 

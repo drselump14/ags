@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""agent-top: live TUI of all running coding agent sessions (frontend for `ccs`).
+"""ags-top: live TUI of all running coding agent sessions (frontend for `ags`).
 
-All data and actions come from the `ccs` backend:
-  ccs list --json [--all] [query]   ccs focus <id>   ccs forget <id>   ccs kill <id>
+All data and actions come from the `ags` backend:
+  ags list --json [--all] [query]   ags focus <id>   ags forget <id>   ags kill <id>
 
-Usage: agent-top [--once]
+Usage: ags [--once]   (or ags-top [--once])
   --once             quit after focusing a session (picker mode)
 
 Keys / mouse:
@@ -33,25 +33,25 @@ REFRESH = 1.0
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 ICON = {"waiting": "◆", "done": "✔", "error": "✖", "idle": "·", "dead": "☠"}
 LABEL = {"waiting": "WAITING"}
-CCS = shutil.which("ccs") or str(Path(__file__).resolve().with_name("ccs"))
+AGS = shutil.which("ags") or str(Path(__file__).resolve().with_name("ags"))
 ONCE = "--once" in sys.argv[1:]
 
 
 # ---------------------------------------------------------------- backend calls
 
-def ccs(*args):
-    r = subprocess.run([CCS, *args], capture_output=True, text=True)
+def ags(*args):
+    r = subprocess.run([AGS, *args], capture_output=True, text=True)
     return r.returncode, r.stdout, r.stderr.strip()
 
 
 def load(show_dead, query=""):
-    code, out, err = ccs("list", "--json", *(["--all"] if show_dead else []), *([query] if query.strip() else []))
+    code, out, err = ags("list", "--json", *(["--all"] if show_dead else []), *([query] if query.strip() else []))
     if code != 0:
-        return [], err or "ccs list failed"
+        return [], err or "ags list failed"
     try:
         return json.loads(out), None
     except ValueError:
-        return [], "bad JSON from ccs"
+        return [], "bad JSON from ags"
 
 
 # ---------------------------------------------------------------- formatting
@@ -221,14 +221,14 @@ def main(scr):
     def act(verb):
         if not rows:
             return False
-        code, _, err = ccs(verb, rows[sel]["id"])
+        code, _, err = ags(verb, rows[sel]["id"])
         if code != 0:
-            flash(err or f"ccs {verb} failed")
+            flash(err or f"ags {verb} failed")
         return code == 0
 
     while True:
         if time.time() - fetched_at >= REFRESH:
-            # ccs re-sorts by state/recency every poll, so keep the cursor on the
+            # ags re-sorts by state/recency every poll, so keep the cursor on the
             # same session id; forced reloads (fetched_at == 0: new query, toggle,
             # forget) keep the index they set instead
             keep_id = rows[sel]["id"] if fetched_at and sel < len(rows) else None

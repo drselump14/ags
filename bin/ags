@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""ccs — Agent sessions backend (Claude Code & Antigravity).
+"""ags — agent sessions: live view of Claude Code & Antigravity sessions.
 
-Single source of truth for frontends (agent-top TUI, Alfred workflow, ...).
+Single source of truth for frontends (the ags TUI, Alfred workflow, ...).
 Reads per-session state written by ~/.claude/hooks/session-state.sh and agy-session-state.sh.
 
 Usage:
-  ccs list [--json] [--all] [query]
+  ags [--once]                  live TUI (bin/ags-top); --once quits after focusing
+  ags list [--json] [--all] [query]
                                 sessions, sorted waiting > working > error > done > idle;
                                 query keeps sessions whose name, project, state, profile,
                                 account, org, activity or prompt contain every word
-  ccs focus <id>                focus the session's kitty pane and raise kitty;
+  ags focus <id>                focus the session's kitty pane and raise kitty;
                                 tmux-hosted sessions: the attached pane, or reattach
                                 in a new kitty window when detached
-  ccs kill <id>                 SIGTERM the session's process, then forget it;
+  ags kill <id>                 SIGTERM the session's process, then forget it;
                                 cwk/cpr tmux sessions (@claude tag): kill the tmux session
-  ccs forget <id>               delete a session's state file
-  ccs alfred [query]            Alfred Script Filter JSON
+  ags forget <id>               delete a session's state file
+  ags alfred [query]            Alfred Script Filter JSON
   <id> may be any unique prefix of the session id.
 
 JSON session fields:
@@ -41,7 +42,7 @@ KITTY_BUNDLE = "net.kovidgoyal.kitty"
 # Alfred can't color text, so each state gets a colored icon (same palette as the TUI).
 STATE_RGB = {"waiting": (200, 70, 220), "working": (240, 190, 30), "error": (230, 60, 60),
              "done": (60, 190, 90), "idle": (70, 130, 230), "dead": (130, 130, 130)}
-ICON_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "agent-top" / "icons"
+ICON_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ags" / "icons"
 
 
 # ---------------------------------------------------------------- data
@@ -315,7 +316,7 @@ def sessions(include_dead=False, query=""):
 def find(prefix):
     matches = [p for p in STATE_DIR.glob("*.json") if p.stem.startswith(prefix)]
     if len(matches) != 1:
-        raise SystemExit(f"ccs: {'no' if not matches else 'ambiguous'} session matching '{prefix}'")
+        raise SystemExit(f"ags: {'no' if not matches else 'ambiguous'} session matching '{prefix}'")
     return matches[0]
 
 
@@ -325,11 +326,11 @@ def find_raw(prefix):
     if len(file_matches) == 1:
         return file_matches[0], json.loads(file_matches[0].read_text())
     if len(file_matches) > 1:
-        raise SystemExit(f"ccs: ambiguous session matching '{prefix}'")
+        raise SystemExit(f"ags: ambiguous session matching '{prefix}'")
     live = [raw for raw in _discover_agy_raw(set(), set(), time.time()) if raw["session_id"].startswith(prefix)]
     if len(live) == 1:
         return None, live[0]
-    raise SystemExit(f"ccs: {'no' if not live else 'ambiguous'} session matching '{prefix}'")
+    raise SystemExit(f"ags: {'no' if not live else 'ambiguous'} session matching '{prefix}'")
 
 
 # ---------------------------------------------------------------- actions
@@ -355,7 +356,7 @@ def _os_window_id(sock, wid):
 def _raise_kitty(sock, wid):
     """Bring the kitty instance owning `sock` to front.
 
-    Several kitty processes run (main terminal + agent-top popups), so
+    Several kitty processes run (main terminal + ags popups), so
     `open -b <bundle>` may raise the wrong one. Prefer yabai on the exact OS
     window (also switches space/display), then the exact process by pid.
     """
@@ -454,14 +455,14 @@ def _focus_tmux(raw, tsock, pane):
         _raise_kitty(sock, wid)
         return True
     if not socks:
-        raise SystemExit("ccs: tmux session detached and no kitty remote-control socket found")
+        raise SystemExit("ags: tmux session detached and no kitty remote-control socket found")
     # detached: reattach in a new kitty OS window titled like `tui` does, so `tui <sess>` finds it too
     sock = socks[0]
     r = subprocess.run([_kitty_bin(), "@", "--to", sock, "launch", "--type=os-window",
                         f"--os-window-title={sess}", f"--title={sess}", "--cwd", raw.get("cwd") or str(Path.home()),
                         *tmux, "attach-session", "-t", sess], capture_output=True, text=True)
     if r.returncode != 0:
-        raise SystemExit(f"ccs: could not open kitty window for tmux session '{sess}': {r.stderr.strip()}")
+        raise SystemExit(f"ags: could not open kitty window for tmux session '{sess}': {r.stderr.strip()}")
     wid = r.stdout.strip()
     time.sleep(0.3)  # let the OS window map before yabai/osascript raise it
     _raise_kitty(sock, wid if wid.isdigit() else None)
@@ -479,10 +480,10 @@ def focus(prefix):
                            capture_output=True, text=True)
         _raise_kitty(sock, wid)
         if r.returncode != 0:
-            raise SystemExit(f"ccs: focus failed: {r.stderr.strip() or 'kitty pane gone?'}")
+            raise SystemExit(f"ags: focus failed: {r.stderr.strip() or 'kitty pane gone?'}")
         return
     _raise_kitty(sock, None)
-    raise SystemExit("ccs: session not running in kitty; raised kitty only")
+    raise SystemExit("ags: session not running in kitty; raised kitty only")
 
 
 def _kill_tmux_session(raw):
@@ -628,6 +629,9 @@ def print_table(rows):
 # ---------------------------------------------------------------- cli
 
 def main(argv):
+    if not argv or argv[0] == "--once":
+        tui = Path(__file__).resolve().with_name("ags-top")
+        os.execv(str(tui), [str(tui), *argv])
     cmd = argv[0] if argv else "list"
     args = argv[1:]
     if cmd == "list":

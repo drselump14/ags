@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Agent-Sessions.alfredworkflow (keyword: cls) that fronts the `ccs` backend."""
+"""Build Agent-Sessions.alfredworkflow (keyword: cls) that fronts the `ags` backend."""
 import plistlib, uuid, zipfile
 from pathlib import Path
 
@@ -12,28 +12,28 @@ info = {
     "bundleid": "local.ccs.agent-sessions",
     "name": "Agent Sessions",
     "description": "List Claude Code and agy sessions and jump to their kitty pane",
-    "createdby": "ccs",
+    "createdby": "ags",
     "category": "Tools",
     "disabled": False,
     "version": "1.0",
     "webaddress": "",
     "readme": "cls [query]  — list sessions (waiting/working first)\n"
               "↩ focus kitty pane · ⌘ show prompt · ⌥↩ forget session\n"
-              "Backend: ~/.local/bin/ccs",
+              "Backend: ~/.local/bin/ags",
     "objects": [
         {"type": "alfred.workflow.input.scriptfilter", "uid": sf, "version": 3, "config": {
             "keyword": "cls", "withspace": True, "argumenttype": 1,
             "title": "Agent sessions", "subtext": "Jump to a Claude Code or agy session",
             "runningsubtext": "Loading sessions…",
             "type": 0, "scriptargtype": 1, "scriptfile": "", "escaping": 102,
-            "script": env + 'ccs alfred "$1"',
+            "script": env + 'ags alfred "$1"',
             "alfredfiltersresults": False, "alfredfiltersresultsmatchmode": 0,
             "queuemode": 1, "queuedelaymode": 0, "queuedelaycustom": 3,
             "queuedelayimmediatelyshowsresults": True,
         }},
         {"type": "alfred.workflow.action.script", "uid": act, "version": 2, "config": {
             "type": 0, "scriptargtype": 1, "scriptfile": "", "escaping": 102, "concurrently": False,
-            "script": env + 'ccs alfred-action "$1"',
+            "script": env + 'ags alfred-action "$1"',
         }},
     ],
     "connections": {sf: [

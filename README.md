@@ -1,6 +1,6 @@
-# agent-top
+# ags
 
-See every running [Claude Code](https://claude.com/claude-code) and Antigravity (`agy`) session at a glance — what each one is doing, which are waiting on you, and jump straight to its terminal pane.
+**ags** (agent sessions) is `top` for your coding agents. One live view of every running agent session — [Claude Code](https://claude.com/claude-code) and Antigravity (`agy`) — showing what each is doing, which ones are waiting on you, and a key to jump straight to its terminal pane.
 
 ```
  Agent sessions    WAITING:1  working:2  done:1                      14:02:11
@@ -12,14 +12,24 @@ See every running [Claude Code](https://claude.com/claude-code) and Antigravity 
  ✔  done     infra                pers bob@ 2m10s   -     40k   Fixed the flaky deploy step.
 ```
 
-Built for macOS + [kitty](https://sw.kovidgoyal.net/kitty/), with an optional [Alfred](https://www.alfredapp.com/) frontend.
+Built for macOS + [kitty](https://sw.kovidgoyal.net/kitty/) (tmux-hosted sessions work too), with an optional [Alfred](https://www.alfredapp.com/) frontend.
+
+## Supported agents
+
+| Agent | How sessions are tracked |
+|---|---|
+| Claude Code | hooks in `settings.json` (`hooks/session-state.sh`); one install per `CLAUDE_CONFIG_DIR` profile |
+| Antigravity (`agy`) | hooks in `~/.gemini/config/hooks.json` (`hooks/agy-session-state.sh`); live `agy` processes are also discovered automatically |
 
 ## Features
 
-- **Live session list** — state (waiting / working / done / error / idle), current tool call, turn time, todo progress, context size.
-- **Waiting first** — sessions blocked on a permission prompt or question sort to the top.
-- **Jump to session** — click a row (or press enter) to focus the exact kitty pane, across tabs and OS windows.
-- **Multiple accounts** — works across separate `CLAUDE_CONFIG_DIR` profiles and shows which account each session uses.
+- **Live session list** — state (waiting / working / done / error / idle), current tool call, turn time, todo progress, context size, subagent count.
+- **Waiting first** — sessions blocked on a permission prompt or a question sort to the top.
+- **Jump to session** — click a row or press enter to focus the exact kitty pane, across tabs and OS windows. Detached tmux sessions are reattached in a new kitty window.
+- **Search** — `/` filters live by name, project, state, profile, account, activity or prompt.
+- **Detail panel** — full prompt and latest activity of the selected session, wrapped over several lines.
+- **Multiple accounts and profiles** — shows which profile and account each session runs under.
+- **Kill / forget** — end a session (and its tmux session) or drop a stale one from the list.
 - **Notifications** — macOS notification when a session finishes (with a summary of the result) or needs input; clicking it jumps to the pane.
 - **Alfred workflow** — keyword `cls` lists sessions with a colored icon per state; ↩ jumps to one.
 
@@ -29,14 +39,14 @@ Built for macOS + [kitty](https://sw.kovidgoyal.net/kitty/), with an optional [A
 Claude Code hooks ──► hooks/session-state.sh     ──┐
                                                     ├──► ~/.claude/session-state/<session>.json
 Antigravity hooks ──► hooks/agy-session-state.sh ──┘              │
-                                                           bin/ccs  (backend)
+                                                       bin/ags  (backend + CLI)
                                                    ┌──────────────┴──────────────┐
-                                           bin/agent-top (TUI)          Alfred workflow (cls)
+                                            bin/ags-top (TUI)           Alfred workflow (cls)
 ```
 
-- `hooks/session-state.sh` (Claude Code) and `hooks/agy-session-state.sh` (`agy`) run on hook events and keep one small JSON state file per session.
-- `bin/ccs` is the backend: it reads state files, adds liveness/account/context info, and performs actions. Frontends only talk to `ccs`.
-- `hooks/notify.sh` sends notifications on `Stop` / `Notification` (for both Claude Code and `agy`).
+- The hook scripts run on each agent's hook events and keep one small JSON state file per session.
+- `bin/ags` is the backend and the command you run: with no arguments it opens the TUI (`bin/ags-top`); its subcommands read the state files, add liveness, account and context info, and perform actions. Frontends only talk to `ags`, so writing your own is a matter of parsing `ags list --json`.
+- `hooks/notify.sh` sends notifications on stop / needs-input events for every agent.
 
 ## Requirements
 
@@ -52,50 +62,67 @@ Antigravity hooks ──► hooks/agy-session-state.sh ──┘              �
 ## Install
 
 ```sh
-git clone https://github.com/drselump14/agent-top.git
-cd agent-top
+git clone https://github.com/drselump14/ags.git
+cd ags
 ./install.sh            # add --alfred to also import the Alfred workflow
 ```
 
-The installer links `ccs` and `agent-top` (plus a `claude-top` alias) into `~/.local/bin`, links the hooks into `~/.claude/hooks`, and registers them in `~/.claude/settings.json` and `~/.gemini/config/hooks.json` (a backup is written next to each). Re-running is safe.
+The installer:
 
-Using several profiles (`CLAUDE_CONFIG_DIR`)? Run the installer once per profile, e.g. `CLAUDE_CONFIG_DIR=~/.claude-work ./install.sh`, or symlink the profiles' `settings.json` to one file.
+- links `ags` and `ags-top` into `~/.local/bin` (plus `agent-top`, `claude-top` and `ccs` aliases for the old names),
+- links the hooks into `$CLAUDE_CONFIG_DIR/hooks` (default `~/.claude/hooks`),
+- registers them in Claude Code's `settings.json` and, when `agy` is present, in `~/.gemini/config/hooks.json`. A backup is written next to each file.
 
-Sessions appear after their next hook event (send a message in an already-running session to make it show up); live `agy` processes are also discovered automatically.
+Re-running is safe. With several Claude Code profiles, run it once per profile, e.g. `CLAUDE_CONFIG_DIR=~/.claude-work ./install.sh`.
+
+Sessions appear after their next hook event — send a message in an already-running session to make it show up.
 
 ## Usage
 
 ```sh
-agent-top                 # live TUI
-agent-top --once          # picker: quit after focusing a session
-ccs list                  # plain table
-ccs list --json [--all]   # data for your own frontend (--all includes dead sessions)
-ccs list [query]          # only sessions matching every word (name, project, state, prompt, ...)
-ccs focus <id-prefix>     # jump to a session's kitty pane
-ccs forget <id-prefix>    # drop a session from the list
-ccs alfred [query]        # Alfred Script Filter JSON
+ags                       # live TUI
+ags --once                # picker: quit after focusing a session
+ags list                  # plain table
+ags list --json [--all]   # data for your own frontend (--all includes dead sessions)
+ags list [query]          # only sessions matching every word (name, project, state, prompt, ...)
+ags focus <id-prefix>     # jump to a session's pane
+ags kill <id-prefix>      # end a session (and its tmux session), then forget it
+ags forget <id-prefix>    # drop a session from the list
+ags alfred [query]        # Alfred Script Filter JSON
 ```
 
-**TUI keys:** click / enter — focus · wheel / j / k — move · / — search · a — show dead sessions · x — forget · q — quit
+### TUI keys
 
-**TUI search:** `/` then type to filter live (all words must match name, project, state, profile, account, activity or prompt). enter focuses the selected match, ↑/↓ or ctrl-n/ctrl-p move, ctrl-u clears the input, esc stops editing, esc again clears the filter.
+| Key | Action |
+|---|---|
+| click, enter | focus the session's pane (and quit with `--once`) |
+| wheel, j / k, ↑ / ↓, ctrl-n / ctrl-p | move |
+| g / G | top / bottom |
+| / | search; type to filter, enter focuses, esc stops editing, esc again clears |
+| ctrl-u | clear the search input |
+| a | show / hide dead sessions |
+| x | forget selected |
+| K | kill selected (asks y/n) |
+| q, esc | quit (esc clears an active search first) |
 
-**Alfred:** `cls [query]` — filter by project, state, profile, account or prompt. ↩ focus · ⌘ show prompt · ⌥↩ forget.
+### Alfred
+
+`cls [query]` — filter by project, state, profile, account or prompt. ↩ focus · ⌘ show prompt · ⌥↩ forget.
 
 ## Tip: own window with a bigger font
 
-kitty's font size is per OS window, so give agent-top its own kitty instance:
+kitty's font size is per OS window, so give ags its own kitty instance:
 
 ```conf
 # kitty.conf — ctrl+space then a
-map ctrl+space>a launch --type=background kitty -o font_size=14 -o remember_window_size=no -o initial_window_width=150c -o initial_window_height=32c -T agent-top ~/.local/bin/agent-top
+map ctrl+space>a launch --type=background kitty -o font_size=14 -o remember_window_size=no -o initial_window_width=150c -o initial_window_height=32c -T ags ~/.local/bin/ags
 ```
 
 ## Notes
 
-- The hook adds roughly 70 ms per tool call; it always exits 0 and never blocks Claude.
-- Todo progress is read from `TodoWrite` tool calls.
-- State files are removed on `SessionEnd`; sessions whose process died are hidden (show them with `a` / `--all`).
+- The hooks add roughly 70 ms per tool call; they always exit 0 and never block the agent.
+- Todo progress is read from the agent's todo tool calls (`TodoWrite` in Claude Code).
+- State files are removed when a session ends; sessions whose process died are hidden (show them with `a` / `--all`).
 
 ## License
 

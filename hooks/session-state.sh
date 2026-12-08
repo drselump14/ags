@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Claude Code hook: keep one JSON state file per session in ~/.claude/session-state/
-# for the `agent-top` TUI. Wired to: SessionStart, UserPromptSubmit, PreToolUse,
+# for the `ags` TUI. Wired to: SessionStart, UserPromptSubmit, PreToolUse,
 # PostToolUse, PermissionRequest, Notification, Stop, StopFailure, SubagentStart,
 # SubagentStop, SessionEnd. Always exits 0 so it can never block Claude.
 
@@ -101,7 +101,7 @@ jq -n \
       $s + {subagents: ([($s.subagents // 1) - 1, 0] | max)}
     else $s end
 ' >"$tmp" 2>/dev/null && mv "$tmp" "$file" || rm -f "$tmp"
-# Nudge the sketchybar agent-top widget (no-op when sketchybar isn't running).
+# Nudge the sketchybar ags widget (no-op when sketchybar isn't running).
 sb=$(command -v sketchybar || echo /opt/homebrew/bin/sketchybar)
 [[ -x $sb ]] && ("$sb" --trigger agent_sessions >/dev/null 2>&1 &)
 exit 0
