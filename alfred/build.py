@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Claude-Sessions.alfredworkflow (keyword: cls) that fronts the `ccs` backend."""
+"""Build Agent-Sessions.alfredworkflow (keyword: cls) that fronts the `ccs` backend."""
 import plistlib, uuid, zipfile
 from pathlib import Path
 
@@ -9,9 +9,9 @@ sf, act = str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper()
 CMD, ALT = 1048576, 524288
 
 info = {
-    "bundleid": "local.ccs.claude-sessions",
-    "name": "Claude Sessions",
-    "description": "List Claude Code sessions and jump to their kitty pane",
+    "bundleid": "local.ccs.agent-sessions",
+    "name": "Agent Sessions",
+    "description": "List Claude Code and agy sessions and jump to their kitty pane",
     "createdby": "ccs",
     "category": "Tools",
     "disabled": False,
@@ -23,7 +23,7 @@ info = {
     "objects": [
         {"type": "alfred.workflow.input.scriptfilter", "uid": sf, "version": 3, "config": {
             "keyword": "cls", "withspace": True, "argumenttype": 1,
-            "title": "Claude sessions", "subtext": "Jump to a Claude Code session",
+            "title": "Agent sessions", "subtext": "Jump to a Claude Code or agy session",
             "runningsubtext": "Loading sessions…",
             "type": 0, "scriptargtype": 1, "scriptfile": "", "escaping": 102,
             "script": env + 'ccs alfred "$1"',
@@ -43,7 +43,7 @@ info = {
     "uidata": {sf: {"xpos": 50, "ypos": 50}, act: {"xpos": 300, "ypos": 50}},
 }
 
-out = here / "Claude-Sessions.alfredworkflow"
+out = here / "Agent-Sessions.alfredworkflow"
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
     z.writestr("info.plist", plistlib.dumps(info))
 print(out)

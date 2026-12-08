@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""ccs — Claude Code sessions backend.
+"""ccs — Agent sessions backend (Claude Code & Antigravity).
 
-Single source of truth for frontends (claude-top TUI, Alfred workflow, ...).
-Reads per-session state written by ~/.claude/hooks/session-state.sh.
+Single source of truth for frontends (agent-top TUI, Alfred workflow, ...).
+Reads per-session state written by ~/.claude/hooks/session-state.sh and agy-session-state.sh.
 
 Usage:
   ccs list [--json] [--all] [query]
@@ -41,7 +41,7 @@ KITTY_BUNDLE = "net.kovidgoyal.kitty"
 # Alfred can't color text, so each state gets a colored icon (same palette as the TUI).
 STATE_RGB = {"waiting": (200, 70, 220), "working": (240, 190, 30), "error": (230, 60, 60),
              "done": (60, 190, 90), "idle": (70, 130, 230), "dead": (130, 130, 130)}
-ICON_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "claude-top" / "icons"
+ICON_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "agent-top" / "icons"
 
 
 # ---------------------------------------------------------------- data
@@ -58,28 +58,36 @@ def _alive(pid):
         return True
 
 
-def _ctx_tokens(path):
-    """Context size of the latest assistant turn, from the transcript tail."""
+def _transcript_meta(path):
+    """(ctx_tokens, model) of the latest assistant turn, from a Claude or agy transcript tail."""
     if not path:
-        return None
+        return None, None
     try:
         with open(path, "rb") as f:
             f.seek(0, 2)
             f.seek(max(0, f.tell() - 256 * 1024))
             lines = f.read().decode("utf-8", "ignore").splitlines()
     except OSError:
-        return None
+        return None, None
     for line in reversed(lines):
-        if '"usage"' not in line:
-            continue
-        try:
-            u = json.loads(line).get("message", {}).get("usage")
-        except ValueError:
-            continue
-        if u:
-            return (u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
-                    + u.get("cache_creation_input_tokens", 0))
-    return None
+        if '"usage"' in line:
+            try:
+                msg = json.loads(line).get("message") or {}
+                u = msg.get("usage")
+            except ValueError:
+                continue
+            if u:
+                tok = (u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
+                       + u.get("cache_creation_input_tokens", 0))
+                return tok, msg.get("model")
+        elif '"input_tokens"' in line:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("type") == "PLANNER_RESPONSE" and "input_tokens" in d:
+                return d.get("input_tokens", 0) + d.get("cache_read_tokens", 0), d.get("model")
+    return None, None
 
 
 _acct_cache = {}  # .claude.json path -> (mtime, (email, org))
@@ -155,16 +163,29 @@ def _normalize(raw, path, now):
     alive = _alive(raw.get("pid"))
     state = raw.get("state", "idle") if alive else "dead"
     ts, te = raw.get("turn_start"), raw.get("turn_end")
-    email, org = _account(raw.get("config_dir"))
+    is_agy = raw.get("agent") == "agy"
+    ctx_tokens, tx_model = _transcript_meta(raw.get("transcript_path"))
+    if is_agy:
+        profile = "agy"
+        account = tx_model or raw.get("model") or "agy"
+        org = "Antigravity"
+        name = raw.get("name") or raw.get("first_prompt") or None
+    else:
+        email, org = _account(raw.get("config_dir"))
+        profile = _profile(raw.get("config_dir"))
+        account = email or "?"
+        org = org or ""
+        name = _session_name(raw.get("config_dir"), raw.get("cwd", ""), raw.get("session_id", path.stem))
     return {
         "id": raw.get("session_id", path.stem),
-        "name": _session_name(raw.get("config_dir"), raw.get("cwd", ""), raw.get("session_id", path.stem)),
+        "agent": "agy" if is_agy else "claude",
+        "name": name,
         "project": Path(raw.get("cwd", "")).name or "?",
         "cwd": raw.get("cwd", ""),
-        "profile": _profile(raw.get("config_dir")),
-        "account": email or "?",
-        "account_short": (email or "?")[:4],
-        "org": org or "",
+        "profile": profile,
+        "account": account,
+        "account_short": account[:4],
+        "org": org,
         "state": state,
         "activity": raw.get("activity", ""),
         "prompt": raw.get("prompt", ""),
@@ -173,7 +194,7 @@ def _normalize(raw, path, now):
         "todo_current": raw.get("todo_current"),
         "tools": raw.get("tools", 0),
         "subagents": raw.get("subagents", 0),
-        "ctx_tokens": _ctx_tokens(raw.get("transcript_path")),
+        "ctx_tokens": ctx_tokens,
         "turn_start": ts,
         "turn_end": te,
         "turn_secs": int((te or now) - ts) if ts else None,
@@ -201,15 +222,91 @@ def matches(s, query):
     return all(w in hay for w in words)
 
 
+def _agy_cwds(pids):
+    """Map pid -> cwd for live processes via a single lsof call."""
+    if not pids:
+        return {}
+    r = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fn", "-p", ",".join(str(p) for p in pids)],
+                       capture_output=True, text=True)
+    out, cur = {}, None
+    for line in r.stdout.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            cur = int(line[1:])
+        elif line.startswith("n") and cur is not None:
+            out[cur] = line[1:]
+    return out
+
+
+def _discover_agy_raw(known_pids, known_ids, now):
+    """Discover running `agy` (antigravity) processes that haven't written a hook state file yet."""
+    r = subprocess.run(["ps", "-eo", "pid=,command="], capture_output=True, text=True)
+    found = []
+    for line in r.stdout.splitlines():
+        m = re.match(r"\s*(\d+)\s+(.*)", line)
+        if not m:
+            continue
+        pid, cmd = int(m.group(1)), m.group(2)
+        if pid in known_pids:
+            continue
+        parts = cmd.split()
+        exe = parts[0] if parts else ""
+        if not (exe.endswith("/antigravity") or exe == "antigravity"):
+            continue
+        sid = None
+        for i, tok in enumerate(parts):
+            if tok in ("-r", "--resume") and i + 1 < len(parts):
+                sid = parts[i + 1]
+                break
+        if sid and sid in known_ids:
+            continue
+        found.append((pid, sid or f"agy-{pid}", sid))
+    if not found:
+        return []
+    cwds = _agy_cwds([p for p, _, _ in found])
+    brain_root = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+    out = []
+    for pid, sid, resumed in found:
+        env = _proc_env(pid, {"KITTY_WINDOW_ID", "KITTY_LISTEN_ON", "TMUX", "TMUX_PANE"})
+        tx = ""
+        if resumed:
+            cand = brain_root / resumed / ".system_generated" / "logs" / "transcript_full.jsonl"
+            if cand.exists():
+                tx = str(cand)
+        out.append({
+            "agent": "agy",
+            "session_id": sid,
+            "cwd": cwds.get(pid, ""),
+            "transcript_path": tx,
+            "model": "",
+            "pid": pid,
+            "kitty_window_id": env.get("KITTY_WINDOW_ID", ""),
+            "kitty_listen_on": env.get("KITTY_LISTEN_ON", ""),
+            "tmux": env.get("TMUX", ""),
+            "tmux_pane": env.get("TMUX_PANE", ""),
+            "state": "idle",
+            "activity": "running (awaiting hook)",
+            "prompt": "",
+            "updated": int(now),
+        })
+    return out
+
+
 def sessions(include_dead=False, query=""):
     now = time.time()
-    out = []
+    out, known_pids, known_ids = [], set(), set()
     for p in STATE_DIR.glob("*.json"):
         try:
             s = _normalize(json.loads(p.read_text()), p, now)
         except (OSError, ValueError):
             continue
+        if s["alive"] and s["pid"]:
+            known_pids.add(s["pid"])
+        known_ids.add(s["id"])
         if (s["alive"] or include_dead) and matches(s, query):
+            out.append(s)
+    for raw in _discover_agy_raw(known_pids, known_ids, now):
+        s = _normalize(raw, Path(raw["session_id"]), now)
+        if s["alive"] and matches(s, query):
             out.append(s)
     out.sort(key=lambda s: (STATE_ORDER.get(s["state"], 9), -(s["updated"] or 0)))
     return out
@@ -220,6 +317,19 @@ def find(prefix):
     if len(matches) != 1:
         raise SystemExit(f"ccs: {'no' if not matches else 'ambiguous'} session matching '{prefix}'")
     return matches[0]
+
+
+def find_raw(prefix):
+    """Return (path_or_None, raw_dict) for a session id prefix (state file or discovered agy)."""
+    file_matches = [p for p in STATE_DIR.glob("*.json") if p.stem.startswith(prefix)]
+    if len(file_matches) == 1:
+        return file_matches[0], json.loads(file_matches[0].read_text())
+    if len(file_matches) > 1:
+        raise SystemExit(f"ccs: ambiguous session matching '{prefix}'")
+    live = [raw for raw in _discover_agy_raw(set(), set(), time.time()) if raw["session_id"].startswith(prefix)]
+    if len(live) == 1:
+        return None, live[0]
+    raise SystemExit(f"ccs: {'no' if not live else 'ambiguous'} session matching '{prefix}'")
 
 
 # ---------------------------------------------------------------- actions
@@ -245,7 +355,7 @@ def _os_window_id(sock, wid):
 def _raise_kitty(sock, wid):
     """Bring the kitty instance owning `sock` to front.
 
-    Several kitty processes run (main terminal + claude-top popups), so
+    Several kitty processes run (main terminal + agent-top popups), so
     `open -b <bundle>` may raise the wrong one. Prefer yabai on the exact OS
     window (also switches space/display), then the exact process by pid.
     """
@@ -359,7 +469,7 @@ def _focus_tmux(raw, tsock, pane):
 
 
 def focus(prefix):
-    raw = json.loads(find(prefix).read_text())
+    _, raw = find_raw(prefix)
     target = _tmux_target(raw)
     if target and _focus_tmux(raw, *target):
         return
@@ -391,8 +501,7 @@ def _kill_tmux_session(raw):
 
 
 def kill(prefix):
-    path = find(prefix)
-    raw = json.loads(path.read_text())
+    path, raw = find_raw(prefix)
     pid = raw.get("pid")
     if pid and _alive(pid) and _kill_tmux_session(raw):
         pid = None
@@ -401,7 +510,8 @@ def kill(prefix):
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
-    path.unlink()
+    if path is not None:
+        path.unlink()
 
 
 def forget(prefix):
@@ -492,8 +602,8 @@ def alfred(query):
             },
         })
     if not items:
-        items.append({"title": "No Claude sessions" + (f" matching '{query}'" if q else ""),
-                      "subtitle": "State comes from ~/.claude/hooks/session-state.sh", "valid": False})
+        items.append({"title": "No active sessions" + (f" matching '{query}'" if q else ""),
+                      "subtitle": "State comes from session-state hooks (Claude Code & agy)", "valid": False})
     busy = any(s["state"] in ("working", "waiting") for s in sessions())
     out = {"items": items}
     if busy:

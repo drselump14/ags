@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""claude-top: live TUI of all running Claude Code sessions (frontend for `ccs`).
+"""agent-top: live TUI of all running coding agent sessions (frontend for `ccs`).
 
 All data and actions come from the `ccs` backend:
   ccs list --json [--all] [query]   ccs focus <id>   ccs forget <id>   ccs kill <id>
 
-Usage: claude-top [--once]
+Usage: agent-top [--once]
   --once             quit after focusing a session (picker mode)
 
 Keys / mouse:
@@ -113,7 +113,7 @@ def draw(scr, rows, sel, colors, tick, show_dead, msg, fetched_at, query="", edi
         counts[s["state"]] = counts.get(s["state"], 0) + 1
     order = ["waiting", "working", "error", "done", "idle", "dead"]
     summary = "  ".join(f"{LABEL.get(k, k)}:{counts[k]}" for k in order if counts.get(k))
-    put(scr, 0, 1, "Claude sessions", colors["head"] | curses.A_BOLD)
+    put(scr, 0, 1, "Agent sessions", colors["head"] | curses.A_BOLD)
     put(scr, 0, 18, summary or ("no matches" if query else "no sessions"), colors["dim"])
     put(scr, 0, max(18, w - 26), time.strftime("%H:%M:%S") + ("  [all]" if show_dead else ""), colors["dim"])
 
