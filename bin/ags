@@ -21,7 +21,8 @@ Usage:
 
 JSON session fields:
   id, name, project, cwd, profile, account, account_short, org, state, activity, prompt, todo_done, todo_total,
-  todo_current, tools, subagents, ctx_tokens, turn_start, turn_end, turn_secs,
+  todo_current, tools, subagents (agy: active subagent conversations, which are folded
+  into their parent row; subagent_ids lists them), ctx_tokens, turn_start, turn_end, turn_secs,
   updated, updated_ago, pid, alive, kitty_window_id, kitty_listen_on, transcript_path
 """
 import glob
@@ -292,9 +293,79 @@ def _discover_agy_raw(known_pids, known_ids, now):
     return out
 
 
+AGY_CHILD_CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ags" / "agy-children.json"
+_AGY_SPAWN = re.compile(rb'Created the following subagent:.{0,80}?conversationId[^0-9a-f]{1,12}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})')
+
+
+def _agy_children(paths):
+    """Map agy transcript path -> ids of the subagent conversations it spawned.
+
+    agy runs each subagent as its own conversation (own state file); the parent's
+    transcript logs "Created the following subagent: {conversationId: ...}".
+    Transcripts only grow, so scan each from the offset reached last time."""
+    try:
+        cache = json.loads(AGY_CHILD_CACHE.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    out, dirty = {}, False
+    for path in paths:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        ent = cache.get(path) or {"off": 0, "children": []}
+        if size < ent["off"]:  # rewritten: rescan
+            ent = {"off": 0, "children": []}
+        if size > ent["off"]:
+            with open(path, "rb") as f:
+                f.seek(max(0, ent["off"] - 200))  # overlap: a match may straddle the old end
+                data = f.read()
+            kids = ent["children"]
+            for m in _AGY_SPAWN.finditer(data):
+                cid = m.group(1).decode()
+                if cid not in kids:
+                    kids.append(cid)
+            ent = {"off": size, "children": kids}
+            cache[path], dirty = ent, True
+        if ent["children"]:
+            out[path] = ent["children"]
+    if dirty:
+        try:
+            AGY_CHILD_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = AGY_CHILD_CACHE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cache))
+            tmp.replace(AGY_CHILD_CACHE)
+        except OSError:
+            pass
+    return out
+
+
+def _fold_agy_subagents(rows):
+    """Hide agy subagent conversations and count the active ones on their parent row,
+    the way Claude Code subagents show up (SubagentStart/Stop hooks)."""
+    by_id = {s["id"]: s for s in rows}
+    parents = [s for s in rows if s["agent"] == "agy" and s["transcript_path"]]
+    kids_of = _agy_children([s["transcript_path"] for s in parents])
+    hidden = set()
+    for par in parents:
+        kids = [by_id[c] for c in kids_of.get(par["transcript_path"], []) if c in by_id and c != par["id"]]
+        if not kids:
+            continue
+        hidden.update(k["id"] for k in kids)
+        active = [k for k in kids if k["state"] in ("working", "waiting")]
+        par["subagents"] = len(active)
+        par["subagent_ids"] = [k["id"] for k in kids]
+        if active and par["state"] not in ("waiting", "dead"):
+            par["state"] = "waiting" if any(k["state"] == "waiting" for k in active) else "working"
+            latest = max(active, key=lambda k: k["updated"] or 0)
+            if (latest["updated"] or 0) >= (par["updated"] or 0):
+                par["activity"] = latest["activity"]
+    return [s for s in rows if s["id"] not in hidden]
+
+
 def sessions(include_dead=False, query=""):
     now = time.time()
-    out, known_pids, known_ids = [], set(), set()
+    rows, known_pids, known_ids = [], set(), set()
     for p in STATE_DIR.glob("*.json"):
         try:
             s = _normalize(json.loads(p.read_text()), p, now)
@@ -303,12 +374,11 @@ def sessions(include_dead=False, query=""):
         if s["alive"] and s["pid"]:
             known_pids.add(s["pid"])
         known_ids.add(s["id"])
-        if (s["alive"] or include_dead) and matches(s, query):
-            out.append(s)
+        rows.append(s)
     for raw in _discover_agy_raw(known_pids, known_ids, now):
-        s = _normalize(raw, Path(raw["session_id"]), now)
-        if s["alive"] and matches(s, query):
-            out.append(s)
+        rows.append(_normalize(raw, Path(raw["session_id"]), now))
+    rows = _fold_agy_subagents(rows)
+    out = [s for s in rows if (s["alive"] or include_dead) and matches(s, query)]
     out.sort(key=lambda s: (STATE_ORDER.get(s["state"], 9), -(s["updated"] or 0)))
     return out
 
