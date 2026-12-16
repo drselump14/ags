@@ -1,6 +1,6 @@
 # ags
 
-**ags** (agent sessions) is `top` for your coding agents. One live view of every running agent session — [Claude Code](https://claude.com/claude-code) and Antigravity (`agy`) — showing what each is doing, which ones are waiting on you, and a key to jump straight to its terminal pane.
+**ags** (agent sessions) is `top` for your coding agents. One live view of every running agent session — [Claude Code](https://claude.com/claude-code), Antigravity (`agy`), and [opencode](https://opencode.ai) — showing what each is doing, which ones are waiting on you, and a key to jump straight to its terminal pane.
 
 ```
  Agent sessions    WAITING:1  working:2  done:1                      14:02:11
@@ -20,6 +20,9 @@ Built for macOS + [kitty](https://sw.kovidgoyal.net/kitty/) (tmux-hosted session
 |---|---|
 | Claude Code | hooks in `settings.json` (`hooks/session-state.sh`); one install per `CLAUDE_CONFIG_DIR` profile |
 | Antigravity (`agy`) | hooks in `~/.gemini/config/hooks.json` (`hooks/agy-session-state.sh`); live `agy` processes are also discovered automatically |
+| opencode | live `opencode` TUI processes are discovered automatically; title, folder, model and busy state come from `~/.local/share/opencode/opencode.db` |
+
+Agents are listed in the shared `~/.config/agents.json`, with `~/.config/ags/agents.json` merged on top (same `id` overrides, field by field). Adding an agent of an existing kind is a config edit, and `"exclude": ["id"]` or `"enabled": false` drops one; set `AGENTS_CONFIG` / `AGENTS_LOCAL_CONFIG` to use different files.
 
 ## Features
 

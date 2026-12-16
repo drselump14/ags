@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""ags — agent sessions: live view of Claude Code & Antigravity sessions.
+"""ags — agent sessions: live view of Claude Code, Antigravity & opencode sessions.
 
 Single source of truth for frontends (the ags TUI, Alfred workflow, ...).
-Reads per-session state written by ~/.claude/hooks/session-state.sh and agy-session-state.sh.
+Reads per-session state written by ~/.claude/hooks/session-state.sh and agy-session-state.sh;
+opencode sessions are discovered from its running TUI processes and sqlite db.
 
 Usage:
   ags [--once]                  live TUI (bin/ags-top); --once quits after focusing
@@ -31,12 +32,107 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 STATE_DIR = Path.home() / ".claude" / "session-state"
+
+
+# ------------------------------------------------- shared agent registry
+# One file drives which agents exist: csess, ags and tabswitcher all read it.
+# Adding an agent of an existing "kind" is a config edit, not a code change.
+def _builtin_agents():
+    return [
+        {"id": "cwk", "name": "Claude (work)", "kind": "claude", "tag": "cwk",
+         "process": ["claude"], "config_dir": "~/.claude-work", "profile": "work"},
+        {"id": "cpr", "name": "Claude (personal)", "kind": "claude", "tag": "cpr",
+         "process": ["claude"], "config_dir": "~/.claude-personal", "profile": "personal"},
+        {"id": "agy", "name": "Antigravity", "kind": "agy", "tag": "agy",
+         "process": ["antigravity", "agy"], "config_dir": "~/.gemini/antigravity-cli",
+         "profile": "agy", "org": "Antigravity"},
+        {"id": "opencode", "name": "opencode", "kind": "opencode", "tag": "oc",
+         "process": ["opencode"], "config_dir": "~/.local/share/opencode",
+         "profile": "opencode", "org": "OpenCode"},
+    ]
+
+
+def _agent_layer(path):
+    try:
+        text = Path(path).read_text()
+    except OSError:
+        return {}
+    # the registry allows whole-line // comments
+    body = "\n".join(l for l in text.splitlines() if not l.strip().startswith("//"))
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _load_agents():
+    # Layered: built-in defaults < global ~/.config/agents.json <
+    # ~/.config/ags/agents.json. Entries merge by id, field by field. Any layer
+    # can drop lower agents with a top-level "exclude": ["id", ...] or an entry
+    # carrying "enabled": false.
+    global_path = Path(os.environ.get("AGENTS_CONFIG") or Path.home() / ".config" / "agents.json")
+    local_path = Path(os.environ.get("AGENTS_LOCAL_CONFIG") or Path.home() / ".config" / "ags" / "agents.json")
+    order, merged, dropped = [], {}, set()
+
+    def remove(i):
+        dropped.add(i)
+        if i in merged:
+            del merged[i]
+            if i in order:
+                order.remove(i)
+
+    def add(layer):
+        for i in layer.get("exclude") or []:
+            remove(i)
+        for e in layer.get("agents") or []:
+            i = e.get("id")
+            if not i:
+                continue
+            if e.get("enabled") is False:
+                remove(i)
+                continue
+            dropped.discard(i)
+            if i not in merged:
+                merged[i] = {}
+                order.append(i)
+            merged[i].update(e)
+
+    add({"agents": _builtin_agents()})
+    add(_agent_layer(global_path))
+    add(_agent_layer(local_path))
+
+    out = []
+    for i in order:
+        a = merged[i]
+        a.setdefault("tag", a["id"])
+        a.setdefault("profile", a["id"])
+        a["config_dir"] = os.path.expanduser(a.get("config_dir", ""))
+        a["process"] = a.get("process") or [a["id"]]
+        out.append(a)
+    return (out or _builtin_agents()), dropped
+
+
+AGENTS, EXCLUDED = _load_agents()
+AGENT_BY_ID = {a["id"]: a for a in AGENTS}
+
+
+def _agents_of_kind(kind):
+    return [a for a in AGENTS if a.get("kind") == kind]
+
+
+def _kind_of(agent_id):
+    a = AGENT_BY_ID.get(agent_id)
+    return a.get("kind") if a else agent_id
+
+
 STATE_ORDER = {"waiting": 0, "working": 1, "error": 2, "done": 3, "idle": 4, "dead": 5}
 STATE_ICON = {"waiting": "◆", "working": "●", "error": "✖", "done": "✔", "idle": "·", "dead": "☠"}
 KITTY_BUNDLE = "net.kovidgoyal.kitty"
@@ -120,6 +216,10 @@ def _account(cfg):
 
 
 def _profile(cfg):
+    cfg = str(Path(cfg or ""))
+    for a in AGENTS:
+        if a.get("kind") == "claude" and a.get("config_dir") and Path(a["config_dir"]) == Path(cfg):
+            return a["id"]
     name = Path(cfg or "").name.lstrip(".")
     return {"claude-work": "cwk", "claude-personal": "cpr", "claude": "main"}.get(name, name or "?")
 
@@ -165,12 +265,20 @@ def _normalize(raw, path, now):
     alive = _alive(raw.get("pid"))
     state = raw.get("state", "idle") if alive else "dead"
     ts, te = raw.get("turn_start"), raw.get("turn_end")
-    is_agy = raw.get("agent") == "agy"
+    is_agy = raw.get("agent") == "agy" or (AGENT_BY_ID.get(raw.get("agent", "")) or {}).get("kind") == "agy"
+    is_opencode = raw.get("agent") == "opencode" or (AGENT_BY_ID.get(raw.get("agent", "")) or {}).get("kind") == "opencode"
     ctx_tokens, tx_model = _transcript_meta(raw.get("transcript_path"))
+    ag = AGENT_BY_ID.get(raw.get("agent", ""))
     if is_agy:
-        profile = "agy"
+        profile = (ag or {}).get("id", "agy")
         account = tx_model or raw.get("model") or "agy"
-        org = "Antigravity"
+        org = (ag or {}).get("org", "Antigravity")
+        name = raw.get("name") or raw.get("first_prompt") or None
+    elif is_opencode:
+        profile = (ag or {}).get("id", "opencode")
+        account = raw.get("provider") or (ag or {}).get("id", "opencode")
+        org = (ag or {}).get("org", "OpenCode")
+        ctx_tokens, tx_model = raw.get("ctx_tokens"), raw.get("model")
         name = raw.get("name") or raw.get("first_prompt") or None
     else:
         email, org = _account(raw.get("config_dir"))
@@ -180,7 +288,7 @@ def _normalize(raw, path, now):
         name = _session_name(raw.get("config_dir"), raw.get("cwd", ""), raw.get("session_id", path.stem))
     return {
         "id": raw.get("session_id", path.stem),
-        "agent": "agy" if is_agy else "claude",
+        "agent": raw.get("agent") or ("agy" if is_agy else "claude"),
         "name": name,
         "project": Path(raw.get("cwd", "")).name or "?",
         "cwd": raw.get("cwd", ""),
@@ -239,8 +347,9 @@ def _agy_cwds(pids):
     return out
 
 
-def _discover_agy_raw(known_pids, known_ids, now):
-    """Discover running `agy` (antigravity) processes that haven't written a hook state file yet."""
+def _discover_agy_raw(agent, known_pids, known_ids, now):
+    """Discover running antigravity processes that haven't written a hook state file yet."""
+    procs = set(agent.get("process") or ["antigravity"])
     r = subprocess.run(["ps", "-eo", "pid=,command="], capture_output=True, text=True)
     found = []
     for line in r.stdout.splitlines():
@@ -251,8 +360,8 @@ def _discover_agy_raw(known_pids, known_ids, now):
         if pid in known_pids:
             continue
         parts = cmd.split()
-        exe = parts[0] if parts else ""
-        if not (exe.endswith("/antigravity") or exe == "antigravity"):
+        exe = os.path.basename(parts[0]) if parts else ""
+        if exe not in procs:
             continue
         sid = None
         for i, tok in enumerate(parts):
@@ -265,7 +374,7 @@ def _discover_agy_raw(known_pids, known_ids, now):
     if not found:
         return []
     cwds = _agy_cwds([p for p, _, _ in found])
-    brain_root = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+    brain_root = Path(agent.get("config_dir") or "~/.gemini/antigravity-cli") / "brain"
     out = []
     for pid, sid, resumed in found:
         env = _proc_env(pid, {"KITTY_WINDOW_ID", "KITTY_LISTEN_ON", "TMUX", "TMUX_PANE"})
@@ -275,7 +384,7 @@ def _discover_agy_raw(known_pids, known_ids, now):
             if cand.exists():
                 tx = str(cand)
         out.append({
-            "agent": "agy",
+            "agent": agent["id"],
             "session_id": sid,
             "cwd": cwds.get(pid, ""),
             "transcript_path": tx,
@@ -290,6 +399,119 @@ def _discover_agy_raw(known_pids, known_ids, now):
             "prompt": "",
             "updated": int(now),
         })
+    return out
+
+
+OPENCODE_DB = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+_oc_cache = {"mtime": None, "by_dir": {}}
+# opencode subcommands: only the bare TUI (optionally a directory) counts as a session
+OC_SUBCOMMANDS = {"serve", "api", "acp", "pty", "run", "session", "stats", "models", "upgrade",
+                  "update", "uninstall", "debug", "mcp", "plugin", "auth", "reload", "mini",
+                  "service", "machine", "pair", "help"}
+
+
+def _opencode_by_dir(db=OPENCODE_DB):
+    """Newest top-level opencode session per directory, from its sqlite db."""
+    try:
+        mtime = db.stat().st_mtime
+    except OSError:
+        return {}
+    if _oc_cache["mtime"] == mtime:
+        return _oc_cache["by_dir"]
+    out = {}
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
+        rows = con.execute(
+            "select id, coalesce(title,''), coalesce(directory,''), time_created, time_updated,"
+            " time_busy, time_idle, coalesce(tokens_input,0), coalesce(tokens_cache_read,0),"
+            " coalesce(model,'') from session_v2"
+            " where parent_id is null and time_archived is null order by time_updated desc").fetchall()
+        con.close()
+    except sqlite3.Error:
+        return {}
+    for sid, title, d, created, updated, busy, idle, tin, tcache, model in rows:
+        provider = ""
+        if model.startswith("{"):
+            try:
+                mm = json.loads(model)
+                provider = mm.get("providerID") or ""
+                model = mm.get("id") or mm.get("modelID") or ""
+            except ValueError:
+                model = ""
+        if d and d not in out:
+            out[d] = {"id": sid, "title": title, "directory": d, "created": created,
+                      "updated": updated, "busy": bool(busy and busy > (idle or 0)),
+                      "busy_since": busy, "ctx_tokens": tin + tcache,
+                      "model": model, "provider": provider}
+    _oc_cache.update(mtime=mtime, by_dir=out)
+    return out
+
+
+def _discover_opencode_raw(agent, known_pids, known_ids, now):
+    """Running opencode TUI processes, matched to their project's newest session."""
+    procs = set(agent.get("process") or ["opencode"])
+    r = subprocess.run(["ps", "-eo", "pid=,command="], capture_output=True, text=True)
+    found = []
+    for line in r.stdout.splitlines():
+        m = re.match(r"\s*(\d+)\s+(.*)", line)
+        if not m:
+            continue
+        pid, cmd = int(m.group(1)), m.group(2)
+        if pid in known_pids:
+            continue
+        parts = cmd.split()
+        if not parts or os.path.basename(parts[0]) not in procs:
+            continue
+        if any(t in OC_SUBCOMMANDS or t.startswith("-") for t in parts[1:]):
+            continue
+        found.append(pid)
+    if not found:
+        return []
+    cwds = _agy_cwds(found)
+    db = Path(agent.get("config_dir") or "~/.local/share/opencode") / "opencode.db"
+    by_dir = _opencode_by_dir(db)
+    out, used = [], set()
+    for pid in found:
+        cwd = cwds.get(pid, "")
+        hit = by_dir.get(cwd)
+        sid = (hit or {}).get("id") or f"opencode-{pid}"
+        if sid in used:
+            sid = f"{sid}-{pid}"
+        used.add(sid)
+        if sid in known_ids:
+            continue
+        env = _proc_env(pid, {"KITTY_WINDOW_ID", "KITTY_LISTEN_ON", "TMUX", "TMUX_PANE"})
+        out.append({
+            "agent": agent["id"],
+            "session_id": sid,
+            "cwd": cwd,
+            "name": (hit or {}).get("title", ""),
+            "model": (hit or {}).get("model", ""),
+            "provider": (hit or {}).get("provider", ""),
+            "ctx_tokens": (hit or {}).get("ctx_tokens"),
+            "transcript_path": "",
+            "pid": pid,
+            "kitty_window_id": env.get("KITTY_WINDOW_ID", ""),
+            "kitty_listen_on": env.get("KITTY_LISTEN_ON", ""),
+            "tmux": env.get("TMUX", ""),
+            "tmux_pane": env.get("TMUX_PANE", ""),
+            "state": "working" if (hit or {}).get("busy") else "idle",
+            "turn_start": int((hit or {}).get("busy_since", 0) / 1000)
+            if (hit or {}).get("busy") else None,
+            "activity": "running" if hit else "opencode",
+            "prompt": "",
+            "updated": int((hit or {}).get("updated", 0) / 1000) or int(now),
+        })
+    return out
+
+
+def _discover_raw(known_pids, known_ids, now):
+    """Every live agent that is discovered from processes (agy, opencode, ...)."""
+    out = []
+    for a in _agents_of_kind("agy"):
+        out += _discover_agy_raw(a, known_pids, known_ids, now)
+    for a in _agents_of_kind("opencode"):
+        out += _discover_opencode_raw(a, known_pids, known_ids, now)
     return out
 
 
@@ -344,7 +566,7 @@ def _fold_agy_subagents(rows):
     """Hide agy subagent conversations and count the active ones on their parent row,
     the way Claude Code subagents show up (SubagentStart/Stop hooks)."""
     by_id = {s["id"]: s for s in rows}
-    parents = [s for s in rows if s["agent"] == "agy" and s["transcript_path"]]
+    parents = [s for s in rows if _kind_of(s["agent"]) == "agy" and s["transcript_path"]]
     kids_of = _agy_children([s["transcript_path"] for s in parents])
     hidden = set()
     for par in parents:
@@ -375,10 +597,12 @@ def sessions(include_dead=False, query=""):
             known_pids.add(s["pid"])
         known_ids.add(s["id"])
         rows.append(s)
-    for raw in _discover_agy_raw(known_pids, known_ids, now):
+    for raw in _discover_raw(known_pids, known_ids, now):
         rows.append(_normalize(raw, Path(raw["session_id"]), now))
     rows = _fold_agy_subagents(rows)
-    out = [s for s in rows if (s["alive"] or include_dead) and matches(s, query)]
+    out = [s for s in rows
+           if (s["alive"] or include_dead) and matches(s, query)
+           and s.get("profile") not in EXCLUDED and s.get("agent") not in EXCLUDED]
     out.sort(key=lambda s: (STATE_ORDER.get(s["state"], 9), -(s["updated"] or 0)))
     return out
 
@@ -397,7 +621,8 @@ def find_raw(prefix):
         return file_matches[0], json.loads(file_matches[0].read_text())
     if len(file_matches) > 1:
         raise SystemExit(f"ags: ambiguous session matching '{prefix}'")
-    live = [raw for raw in _discover_agy_raw(set(), set(), time.time()) if raw["session_id"].startswith(prefix)]
+    live = [raw for raw in _discover_raw(set(), set(), time.time())
+            if raw["session_id"].startswith(prefix)]
     if len(live) == 1:
         return None, live[0]
     raise SystemExit(f"ags: {'no' if not live else 'ambiguous'} session matching '{prefix}'")
