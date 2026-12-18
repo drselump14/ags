@@ -12,7 +12,7 @@ Keys / mouse:
   wheel, j/k, ↑/↓    move          g/G  top/bottom
   ctrl-n/ctrl-p      move (also while searching)
   /                  search: type to filter (name, project, state, profile,
-                     account, activity, prompt; all words must match),
+                     account, model, activity, prompt; all words must match),
                      enter focuses, esc stops editing, esc again clears
   a                  show/hide dead sessions
   x                  forget selected
@@ -86,6 +86,35 @@ def init_colors():
     return colors
 
 
+_label_attrs = {}  # "#RRGGBB" -> curses attr
+LABEL_PAIR0 = 32   # first color pair for account names, clear of init_colors()
+
+
+def _cube256(color):
+    """Nearest xterm-256 color to #RRGGBB: (index, (r, g, b))."""
+    want = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
+    steps = (0, 95, 135, 175, 215, 255)
+    cube = [(16 + 36 * r + 6 * g + b, (steps[r], steps[g], steps[b]))
+            for r in range(6) for g in range(6) for b in range(6)]
+    grays = [(232 + i, (8 + 10 * i,) * 3) for i in range(24)]
+    return min(cube + grays, key=lambda c: sum((a - b) ** 2 for a, b in zip(want, c[1])))
+
+
+def label_attr(color):
+    """Bold text in the account's color."""
+    if color not in _label_attrs:
+        attr = curses.A_BOLD
+        try:
+            if curses.COLORS >= 256:
+                pair = LABEL_PAIR0 + len(_label_attrs)
+                curses.init_pair(pair, _cube256(color)[0], -1)
+                attr |= curses.color_pair(pair)
+        except (ValueError, curses.error):
+            pass
+        _label_attrs[color] = attr
+    return _label_attrs[color]
+
+
 def put(win, y, x, text, attr=0):
     h, w = win.getmaxyx()
     if y >= h or x >= w:
@@ -96,8 +125,14 @@ def put(win, y, x, text, attr=0):
         pass
 
 
-COLS = [("", 2), ("STATE", 8), ("NAME", 22), ("PROJECT", 16), ("PROF", 4), ("ACCT", 4), ("TURN", 7),
-        ("TODO", 5), ("CTX", 5), ("ACTIVITY", 0)]
+def columns(rows):
+    """(name, width) list; ACCOUNT and MODEL grow to fit their longest value, so they are never cut."""
+    acct = max([len("ACCOUNT")] + [len(s["account_label"]) for s in rows])
+    model = max([len("MODEL")] + [len(s["model"]) for s in rows])
+    return [("", 2), ("STATE", 8), ("ACCOUNT", acct), ("MODEL", model), ("NAME", 22), ("PROJECT", 16),
+            ("TURN", 7), ("TODO", 5), ("CTX", 5), ("ACTIVITY", 0)]
+
+
 LIST_Y = 3  # first data row
 PANEL_NOW_MAX = 6  # max wrapped lines for activity in the detail panel
 PANEL_PROMPT_MAX = 3
@@ -117,8 +152,9 @@ def draw(scr, rows, sel, colors, tick, show_dead, msg, fetched_at, query="", edi
     put(scr, 0, 18, summary or ("no matches" if query else "no sessions"), colors["dim"])
     put(scr, 0, max(18, w - 26), time.strftime("%H:%M:%S") + ("  [all]" if show_dead else ""), colors["dim"])
 
+    cols = columns(rows)
     x = 1
-    for name, width in COLS:
+    for name, width in cols:
         put(scr, 2, x, name, colors["dim"] | curses.A_BOLD)
         x += width + 1 if width else 0
 
@@ -139,7 +175,7 @@ def draw(scr, rows, sel, colors, tick, show_dead, msg, fetched_at, query="", edi
                 out[-1] = out[-1][:tw - 1] + "…"
             return out
 
-        panel.append(("account ", f"{s.get('account', '?')}  ·  {s.get('org') or '-'}  ({s['profile']})", 0))
+        panel.append(("account ", f"{s.get('account', '?')}  ·  {s.get('org') or '-'}  ({s['account_label']})", 0))
         for j, t in enumerate(wrapped(s.get("prompt") or "-", prompt_max)):
             panel.append(("prompt  " if j == 0 else "", t, 0))
         for j, t in enumerate(wrapped(now_line, now_max)):
@@ -161,14 +197,16 @@ def draw(scr, rows, sel, colors, tick, show_dead, msg, fetched_at, query="", edi
         act = s.get("activity") or ""
         if st == "working" and s.get("subagents"):
             act = f"[{s['subagents']} agent{'s' if s['subagents'] > 1 else ''}] {act}"
-        fields = [icon, LABEL.get(st, st), s.get("name") or "-", s["project"], s["profile"], s.get("account_short", "?"), fmt_dur(turn),
-                  todo, fmt_tok(s.get("ctx_tokens")), act]
+        fields = [icon, LABEL.get(st, st), s["account_label"], s["model"] or "-", s.get("name") or "-",
+                  s["project"], fmt_dur(turn), todo, fmt_tok(s.get("ctx_tokens")), act]
         base = curses.A_REVERSE if i == sel else 0
         if i == sel:
             put(scr, y, 0, " " * (w - 1), base)
         x = 1
-        for (name, width), val in zip(COLS, fields):
+        for (name, width), val in zip(cols, fields):
             attr = base | (colors.get(st, 0) if name in ("", "STATE") else 0)
+            if name == "ACCOUNT":
+                attr = base | label_attr(s["account_color"])
             if width:
                 put(scr, y, x, val[:width].ljust(width), attr)
                 x += width + 1

@@ -29,9 +29,9 @@ Agents are listed in the shared `~/.config/agents.json`, with `~/.config/ags/age
 - **Live session list** — state (waiting / working / done / error / idle), current tool call, turn time, todo progress, context size, subagent count.
 - **Waiting first** — sessions blocked on a permission prompt or a question sort to the top.
 - **Jump to session** — click a row or press enter to focus the exact kitty pane, across tabs and OS windows. Detached tmux sessions are reattached in a new kitty window.
-- **Search** — `/` filters live by name, project, state, profile, account, activity or prompt.
+- **Search** — `/` filters live by name, project, state, profile, account, model, activity or prompt.
 - **Detail panel** — full prompt and latest activity of the selected session, wrapped over several lines.
-- **Multiple accounts and profiles** — shows which profile and account each session runs under.
+- **Multiple accounts and profiles** — each session shows its account name in its own color (set `label_color` in `agents.json` to change it), next to the model it is using.
 - **Kill / forget** — end a session (and its tmux session) or drop a stale one from the list.
 - **Notifications** — macOS notification when a session finishes (with a summary of the result) or needs input; clicking it jumps to the pane.
 - **Alfred workflow** — keyword `cls` lists sessions with a colored icon per state; ↩ jumps to one.

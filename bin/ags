@@ -10,7 +10,7 @@ Usage:
   ags list [--json] [--all] [query]
                                 sessions, sorted waiting > working > error > done > idle;
                                 query keeps sessions whose name, project, state, profile,
-                                account, org, activity or prompt contain every word
+                                account, org, model, activity or prompt contain every word
   ags focus <id>                focus the session's kitty pane and raise kitty;
                                 tmux-hosted sessions: the attached pane, or reattach
                                 in a new kitty window when detached
@@ -21,7 +21,8 @@ Usage:
   <id> may be any unique prefix of the session id.
 
 JSON session fields:
-  id, name, project, cwd, profile, account, account_short, org, state, activity, prompt, todo_done, todo_total,
+  id, name, project, cwd, profile, account, account_short, account_label (profile name as in csess),
+  account_color (#RRGGBB), model, org, state, activity, prompt, todo_done, todo_total,
   todo_current, tools, subagents (agy: active subagent conversations, which are folded
   into their parent row; subagent_ids lists them), ctx_tokens, turn_start, turn_end, turn_secs,
   updated, updated_ago, pid, alive, kitty_window_id, kitty_listen_on, transcript_path
@@ -47,15 +48,15 @@ STATE_DIR = Path.home() / ".claude" / "session-state"
 def _builtin_agents():
     return [
         {"id": "cwk", "name": "Claude (work)", "kind": "claude", "tag": "cwk",
-         "process": ["claude"], "config_dir": "~/.claude-work", "profile": "work"},
+         "process": ["claude"], "config_dir": "~/.claude-work", "profile": "work", "label_color": "#FFAF87"},
         {"id": "cpr", "name": "Claude (personal)", "kind": "claude", "tag": "cpr",
-         "process": ["claude"], "config_dir": "~/.claude-personal", "profile": "personal"},
+         "process": ["claude"], "config_dir": "~/.claude-personal", "profile": "personal", "label_color": "#87D7D7"},
         {"id": "agy", "name": "Antigravity", "kind": "agy", "tag": "agy",
          "process": ["antigravity", "agy"], "config_dir": "~/.gemini/antigravity-cli",
-         "profile": "agy", "org": "Antigravity"},
+         "profile": "agy", "org": "Antigravity", "label_color": "#AFAFFF"},
         {"id": "opencode", "name": "opencode", "kind": "opencode", "tag": "oc",
          "process": ["opencode"], "config_dir": "~/.local/share/opencode",
-         "profile": "opencode", "org": "OpenCode"},
+         "profile": "opencode", "org": "OpenCode", "label_color": "#BCBCBC"},
     ]
 
 
@@ -174,7 +175,8 @@ def _transcript_meta(path):
                 u = msg.get("usage")
             except ValueError:
                 continue
-            if u:
+            # "<synthetic>" marks local error messages, not a model turn
+            if u and msg.get("model") != "<synthetic>":
                 tok = (u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
                        + u.get("cache_creation_input_tokens", 0))
                 return tok, msg.get("model")
@@ -222,6 +224,35 @@ def _profile(cfg):
             return a["id"]
     name = Path(cfg or "").name.lstrip(".")
     return {"claude-work": "cwk", "claude-personal": "cpr", "claude": "main"}.get(name, name or "?")
+
+
+# Text colors for accounts with none in the registry, light enough for a dark terminal.
+LABEL_COLORS = ["#87AFFF", "#FF8787", "#AFD787", "#FFD787", "#FFAFD7", "#5FD7AF"]
+
+
+def _account_label(profile):
+    """(label, "#RRGGBB" text color) for a profile. The name is the one csess shows.
+
+    The registry's "color" is meant for filled badges and can be too dark as text,
+    so "label_color" wins when an agent has it."""
+    a = AGENT_BY_ID.get(profile) or {}
+    label = a.get("profile") or profile
+    color = a.get("label_color") or a.get("color")
+    if color:
+        return label, color
+    h = 2166136261  # FNV-1a, 32 bit
+    for b in label.encode():
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return label, LABEL_COLORS[h % len(LABEL_COLORS)]
+
+
+def short_model(model):
+    """claude-opus-5-5 -> opus-5.5; other names are only stripped of a provider prefix."""
+    name = (model or "").rsplit("/", 1)[-1]
+    m = re.match(r"(?:.*\.)?claude-(.+?)(?:-\d{8})?(?:-v\d+(?::\d+)?)?(\[1m\])?$", name)
+    if not m:
+        return name
+    return re.sub(r"(?<=\d)-(?=\d)", ".", m.group(1)) + (m.group(2) or "")
 
 
 _session_idx_cache = {}  # sessions-index.json path -> (mtime, {sessionId: entry})
@@ -286,6 +317,7 @@ def _normalize(raw, path, now):
         account = email or "?"
         org = org or ""
         name = _session_name(raw.get("config_dir"), raw.get("cwd", ""), raw.get("session_id", path.stem))
+    label, color = _account_label(profile)
     return {
         "id": raw.get("session_id", path.stem),
         "agent": raw.get("agent") or ("agy" if is_agy else "claude"),
@@ -295,6 +327,9 @@ def _normalize(raw, path, now):
         "profile": profile,
         "account": account,
         "account_short": account[:4],
+        "account_label": label,
+        "account_color": color,
+        "model": short_model(tx_model or raw.get("model")),
         "org": org,
         "state": state,
         "activity": raw.get("activity", ""),
@@ -320,6 +355,7 @@ def _normalize(raw, path, now):
 
 def haystack(s):
     return " ".join([s["project"], s["name"] or "", s["state"], s["profile"], s["account"], s["org"],
+                     s["account_label"], s["model"],
                      s["activity"], s["prompt"]]).lower()
 
 
@@ -913,12 +949,14 @@ def print_table(rows):
     if not rows:
         print("no sessions")
         return
-    fmt = "{:<2} {:<8} {:<22} {:<18} {:<5} {:<4} {:>7} {:>5} {:>6} {:>5}  {}"
-    print(fmt.format("", "STATE", "NAME", "PROJECT", "PROF", "ACCT", "TURN", "TOOLS", "TODO", "CTX", "ACTIVITY"))
+    aw = max(len("ACCOUNT"), *(len(s["account_label"]) for s in rows))
+    mw = max(len("MODEL"), *(len(s["model"]) for s in rows))
+    fmt = f"{{:<2}} {{:<8}} {{:<{aw}}} {{:<{mw}}} {{:<22}} {{:<18}} {{:>7}} {{:>5}} {{:>6}} {{:>5}}  {{}}"
+    print(fmt.format("", "STATE", "ACCOUNT", "MODEL", "NAME", "PROJECT", "TURN", "TOOLS", "TODO", "CTX", "ACTIVITY"))
     for s in rows:
         todo = f"{s['todo_done']}/{s['todo_total']}" if s["todo_total"] else "-"
-        print(fmt.format(STATE_ICON.get(s["state"], "?"), s["state"], (s["name"] or "-")[:22], s["project"][:18], s["profile"],
-                         s["account_short"],
+        print(fmt.format(STATE_ICON.get(s["state"], "?"), s["state"], s["account_label"], s["model"] or "-",
+                         (s["name"] or "-")[:22], s["project"][:18],
                          fmt_dur(s["turn_secs"]), s["tools"], todo, fmt_tok(s["ctx_tokens"]),
                          s["activity"][:80]))
 
