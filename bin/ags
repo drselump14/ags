@@ -475,8 +475,10 @@ def _discover_opencode_raw(agent, known_pids, known_ids, now):
         cwd = cwds.get(pid, "")
         hit = by_dir.get(cwd)
         sid = (hit or {}).get("id") or f"opencode-{pid}"
+        # Several TUIs in one directory all resolve to that directory's newest
+        # session; show the session once instead of one identical row per TUI.
         if sid in used:
-            sid = f"{sid}-{pid}"
+            continue
         used.add(sid)
         if sid in known_ids:
             continue
